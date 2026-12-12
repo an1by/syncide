@@ -10,11 +10,13 @@ pub const state = @import("state.zig");
 pub const syncer = @import("syncer.zig");
 pub const updater = @import("updater.zig");
 pub const uninstaller = @import("uninstaller.zig");
+pub const tui = @import("tui.zig");
 pub const VERSION = updater.VERSION;
 
 test {
     _ = updater;
     _ = uninstaller;
+    _ = tui;
 }
 
 fn writeDummyExt(
@@ -369,4 +371,20 @@ test "uninstall restore modes: rollback from zip backups, fallback without backu
     const cursor_s3 = try std.Io.Dir.cwd().readFileAlloc(io, cursor_ide.settings_path, arena, .limited(1024));
     try std.testing.expectEqualStrings("{\"theme\":\"duplicated-shared\"}", code_s3);
     try std.testing.expectEqualStrings("{\"theme\":\"duplicated-shared\"}", cursor_s3);
+}
+
+test "extractShortArchiveItem parses bsdtar and zip verbose lines cleanly" {
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "openai.chatgpt",
+        archive.extractShortArchiveItem("a extensions/openai.chatgpt-0.4.50/bin/codex.exe\r\n", &buf),
+    );
+    try std.testing.expectEqualStrings(
+        "esbenp.prettier-vscode",
+        archive.extractShortArchiveItem("  adding: extensions/esbenp.prettier-vscode-10.1.0/dist/index.js (deflated 64%)", &buf),
+    );
+    try std.testing.expectEqualStrings(
+        "User/settings.json",
+        archive.extractShortArchiveItem("a User\\settings.json", &buf),
+    );
 }

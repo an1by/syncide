@@ -44,6 +44,7 @@ curl -fsSL https://raw.githubusercontent.com/an1by/syncide/main/uninstall.sh | s
 
 ## Features
 
+- **Interactive Colorful TUI**: `bun create`-style terminal prompts (`↑`/`↓` arrows, `Space` multi-select toggle, `a` select all, `←`/`→` confirm toggle, `Tab` path edit, `Enter` submit) across `init`, `menu`, `unlink`, `backups clean`, `extension uninstall`, and `uninstall` (with automatic `NO_COLOR` & piped fallback).
 - **Automatic IDE Discovery**: Detects installed VS Code forks across Windows (`%APPDATA%` / `%USERPROFILE%`), Linux (`$XDG_CONFIG_HOME` / `~/.config` / `$HOME`), and macOS (`~/Library/Application Support`), ignoring backup/non-VSCode directories.
 - **Safe `.zip` Backups First**: Compresses existing `User` configs and `extensions/` into `.zip` archives directly inside each IDE's folder before linking.
 - **Zero Disk Duplication & Live Sync**:
@@ -58,7 +59,10 @@ curl -fsSL https://raw.githubusercontent.com/an1by/syncide/main/uninstall.sh | s
 # Scan detected IDEs and check link status
 syncide status
 
-# Interactive setup: pick IDEs to sync (default: all), choose primary IDE, backup (.zip) & link
+# Interactive arrow-key launcher for all syncide actions
+syncide menu
+
+# Interactive setup: arrow keys + Space to toggle IDEs, Enter to confirm, .zip backup & link
 syncide init
 
 # Verify/repair links, reconcile unlinked edits & rebuild extensions.json

@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const linker = @import("linker.zig");
 const paths = @import("paths.zig");
+const tui = @import("tui.zig");
 const types = @import("types.zig");
 
 const Allocator = std.mem.Allocator;
@@ -371,7 +372,24 @@ pub fn populateStoreExtensions(
     store_ext_dir: []const u8,
     merge_others: bool,
 ) !usize {
+    return populateStoreExtensionsProgress(arena, io, primary_ide, other_ides, store_ext_dir, merge_others, null);
+}
+
+pub fn populateStoreExtensionsProgress(
+    arena: Allocator,
+    io: Io,
+    primary_ide: types.IdeInstallation,
+    other_ides: []const types.IdeInstallation,
+    store_ext_dir: []const u8,
+    merge_others: bool,
+    progress: ?*tui.ProgressLine,
+) !usize {
     try Dir.cwd().createDirPath(io, store_ext_dir);
+
+    if (progress) |prog| {
+        prog.start();
+        prog.update(0, 0, null, "scanning...", true);
+    }
 
     var installed_ids: std.StringHashMapUnmanaged(void) = .empty;
     {
@@ -387,14 +405,23 @@ pub fn populateStoreExtensions(
         }
     }
 
-    const CopyCtx = struct {
-        fn copyFromSource(
+    const ExtCopyTask = struct {
+        id: []const u8,
+        folder_name: []const u8,
+        src_full_path: []const u8,
+    };
+
+    var tasks: std.ArrayList(ExtCopyTask) = .empty;
+
+    const PlanCtx = struct {
+        fn collectFromSource(
             alloc: Allocator,
             io_ctx: Io,
             src_ext_dir: []const u8,
             dst_ext_dir: []const u8,
             is_primary: bool,
             seen: *std.StringHashMapUnmanaged(void),
+            out_tasks: *std.ArrayList(ExtCopyTask),
         ) !void {
             if (paths.pathsEqual(src_ext_dir, dst_ext_dir)) {
                 return;
@@ -430,25 +457,59 @@ pub fn populateStoreExtensions(
                 if (seen.contains(meta.id)) {
                     continue;
                 }
+                try seen.put(alloc, meta.id, {});
                 const dst_folder = try Dir.path.join(alloc, &.{ dst_ext_dir, entry.name });
                 if (Dir.accessAbsolute(io_ctx, dst_folder, .{})) |_| {} else |_| {
-                    try linker.copyTreeAbsolute(alloc, io_ctx, meta.full_path, dst_folder);
+                    try out_tasks.append(alloc, .{
+                        .id = meta.id,
+                        .folder_name = meta.folder_name,
+                        .src_full_path = meta.full_path,
+                    });
                 }
-                try seen.put(alloc, meta.id, {});
             }
         }
     };
 
-    try CopyCtx.copyFromSource(arena, io, primary_ide.extensions_dir, store_ext_dir, true, &installed_ids);
+    try PlanCtx.collectFromSource(
+        arena,
+        io,
+        primary_ide.extensions_dir,
+        store_ext_dir,
+        true,
+        &installed_ids,
+        &tasks,
+    );
 
     if (merge_others) {
         for (other_ides) |ide| {
             if (!std.mem.eql(u8, ide.id, primary_ide.id)) {
-                try CopyCtx.copyFromSource(arena, io, ide.extensions_dir, store_ext_dir, false, &installed_ids);
+                try PlanCtx.collectFromSource(
+                    arena,
+                    io,
+                    ide.extensions_dir,
+                    store_ext_dir,
+                    false,
+                    &installed_ids,
+                    &tasks,
+                );
             }
         }
     }
 
+    for (tasks.items, 0..) |task, idx| {
+        if (progress) |prog| {
+            prog.update(idx, tasks.items.len, null, task.id, true);
+        }
+        const dst_folder = try Dir.path.join(arena, &.{ store_ext_dir, task.folder_name });
+        try linker.copyTreeAbsolute(arena, io, task.src_full_path, dst_folder);
+        if (progress) |prog| {
+            prog.update(idx + 1, tasks.items.len, null, task.id, false);
+        }
+    }
+
+    if (progress) |prog| {
+        prog.update(tasks.items.len, tasks.items.len, null, "extensions.json", true);
+    }
     const final_list = try reconcileExtensionsManifest(arena, io, store_ext_dir);
     return final_list.len;
 }

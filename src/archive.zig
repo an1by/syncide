@@ -1,6 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const paths = @import("paths.zig");
+const tui = @import("tui.zig");
 const types = @import("types.zig");
 
 const Allocator = std.mem.Allocator;
@@ -103,6 +104,174 @@ fn deflateBytesAlloc(gpa: Allocator, raw: []const u8) ![]u8 {
     return out_alloc.toOwnedSlice();
 }
 
+pub fn extractShortArchiveItem(raw_line: []const u8, out_buf: *[64]u8) []const u8 {
+    var s = std.mem.trim(u8, raw_line, " \t\r\n");
+    if (std.mem.startsWith(u8, s, "a ")) {
+        s = std.mem.trimStart(u8, s[2..], " \t");
+    } else if (std.mem.startsWith(u8, s, "adding: ")) {
+        s = std.mem.trimStart(u8, s["adding: ".len..], " \t");
+    }
+    if (std.mem.indexOf(u8, s, " (")) |paren_idx| {
+        s = s[0..paren_idx];
+    }
+    if (s.len == 0) {
+        return "";
+    }
+
+    const copy_len = @min(s.len, out_buf.len);
+    for (0..copy_len) |idx| {
+        const c = s[idx];
+        out_buf[idx] = if (c == '\\') '/' else c;
+    }
+    var norm: []const u8 = out_buf[0..copy_len];
+    if (std.mem.startsWith(u8, norm, "./")) {
+        norm = norm[2..];
+    }
+
+    if (std.mem.startsWith(u8, norm, "extensions/")) {
+        const after_ext = norm["extensions/".len..];
+        if (after_ext.len == 0) {
+            return "extensions";
+        }
+        const seg_end = std.mem.indexOfScalar(u8, after_ext, '/') orelse after_ext.len;
+        const folder = after_ext[0..seg_end];
+        // Strip trailing '-<digit>...' version suffix from extension folder name
+        var cut = folder.len;
+        var idx: usize = 0;
+        while (idx + 1 < folder.len) : (idx += 1) {
+            if (folder[idx] == '-' and std.ascii.isDigit(folder[idx + 1])) {
+                cut = idx;
+                break;
+            }
+        }
+        return folder[0..cut];
+    }
+
+    return norm;
+}
+
+fn countTargetsEntriesFast(
+    gpa: Allocator,
+    io: Io,
+    base_dir: []const u8,
+    rel_targets: []const []const u8,
+) usize {
+    var total: usize = 0;
+    var stack: std.ArrayList([]u8) = .empty;
+    defer {
+        for (stack.items) |item| {
+            gpa.free(item);
+        }
+        stack.deinit(gpa);
+    }
+
+    for (rel_targets) |rel| {
+        const root_p = Dir.path.join(gpa, &.{ base_dir, rel }) catch continue;
+        const st = Dir.cwd().statFile(io, root_p, .{ .follow_symlinks = false }) catch {
+            gpa.free(root_p);
+            continue;
+        };
+        if (st.kind == .sym_link) {
+            gpa.free(root_p);
+            continue;
+        }
+        if (st.kind == .file) {
+            total += 1;
+            gpa.free(root_p);
+            continue;
+        }
+        if (st.kind == .directory) {
+            total += 1;
+            stack.append(gpa, root_p) catch {
+                gpa.free(root_p);
+                continue;
+            };
+        } else {
+            gpa.free(root_p);
+        }
+    }
+
+    while (stack.items.len > 0) {
+        const curr = stack.pop().?;
+        defer gpa.free(curr);
+
+        var dir = Dir.openDirAbsolute(io, curr, .{ .iterate = true }) catch continue;
+        defer dir.close(io);
+
+        var it = dir.iterate();
+        while (it.next(io) catch null) |entry| {
+            switch (entry.kind) {
+                .file => {
+                    total += 1;
+                },
+                .directory => {
+                    total += 1;
+                    if (Dir.path.join(gpa, &.{ curr, entry.name })) |child_p| {
+                        stack.append(gpa, child_p) catch {
+                            gpa.free(child_p);
+                        };
+                    } else |_| {}
+                },
+                else => {},
+            }
+        }
+    }
+
+    return total;
+}
+
+fn drainPipeWithProgress(
+    io: Io,
+    pipe_file: File,
+    zip_path: []const u8,
+    total_entries: usize,
+    progress: *tui.ProgressLine,
+) void {
+    var pipe_buf: [8192]u8 = undefined;
+    var pr = pipe_file.readerStreaming(io, &pipe_buf);
+
+    var line_buf: [256]u8 = undefined;
+    var line_len: usize = 0;
+    var hint_buf: [64]u8 = undefined;
+    var last_hint: []const u8 = "";
+
+    var done_entries: usize = 0;
+    var zip_bytes: ?u64 = null;
+    var last_stat_ns: i96 = 0;
+
+    var chunk: [4096]u8 = undefined;
+    while (true) {
+        const n = pr.interface.readSliceShort(&chunk) catch break;
+        if (n == 0) {
+            break;
+        }
+
+        for (chunk[0..n]) |b| {
+            if (b == '\n') {
+                done_entries += 1;
+                const parsed_hint = extractShortArchiveItem(line_buf[0..line_len], &hint_buf);
+                if (parsed_hint.len > 0) {
+                    last_hint = parsed_hint;
+                }
+                line_len = 0;
+            } else if (b != '\r' and line_len < line_buf.len) {
+                line_buf[line_len] = b;
+                line_len += 1;
+            }
+        }
+
+        const now = Io.Clock.awake.now(io).nanoseconds;
+        if (last_stat_ns == 0 or (now - last_stat_ns) >= 250 * std.time.ns_per_ms) {
+            last_stat_ns = now;
+            if (Dir.cwd().statFile(io, zip_path, .{ .follow_symlinks = false })) |zs| {
+                zip_bytes = zs.size;
+            } else |_| {}
+        }
+
+        progress.update(done_entries, total_entries, zip_bytes, last_hint, false);
+    }
+}
+
 /// Pure-Zig DEFLATE + ZIP64 archive builder (zero external tool fallback).
 pub fn createZipPure(
     gpa: Allocator,
@@ -110,6 +279,17 @@ pub fn createZipPure(
     zip_path: []const u8,
     base_dir: []const u8,
     rel_targets: []const []const u8,
+) !void {
+    return createZipPureWithProgress(gpa, io, zip_path, base_dir, rel_targets, null);
+}
+
+pub fn createZipPureWithProgress(
+    gpa: Allocator,
+    io: Io,
+    zip_path: []const u8,
+    base_dir: []const u8,
+    rel_targets: []const []const u8,
+    progress: ?*tui.ProgressLine,
 ) !void {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
@@ -135,11 +315,10 @@ pub fn createZipPure(
     var offset: u64 = 0;
 
     // Bit 11 (0x0800) indicates UTF-8 file names
-    const utf8_flags: zip.LocalFileHeader = undefined;
-    _ = utf8_flags;
     const raw_utf8_flag: u16 = 0x0800;
+    var hint_buf: [64]u8 = undefined;
 
-    for (files.items) |f| {
+    for (files.items, 0..) |f, idx| {
         const raw = try Dir.cwd().readFileAlloc(io, f.abs_path, gpa, .limited(256 * 1024 * 1024));
         defer gpa.free(raw);
 
@@ -185,6 +364,11 @@ pub fn createZipPure(
             try w.writeAll(payload);
         }
         offset += @sizeOf(zip.LocalFileHeader) + f.zip_rel_path.len + payload.len;
+
+        if (progress) |prog| {
+            const h = extractShortArchiveItem(f.zip_rel_path, &hint_buf);
+            prog.update(idx + 1, files.items.len, offset, h, false);
+        }
 
         try central.append(arena, .{
             .name = f.zip_rel_path,
@@ -312,10 +496,34 @@ pub fn createCompressedZip(
     base_dir: []const u8,
     rel_targets: []const []const u8,
 ) !void {
+    return createCompressedZipWithProgress(gpa, io, environ_map, zip_path, base_dir, rel_targets, null);
+}
+
+pub fn createCompressedZipWithProgress(
+    gpa: Allocator,
+    io: Io,
+    environ_map: *const std.process.Environ.Map,
+    zip_path: []const u8,
+    base_dir: []const u8,
+    rel_targets: []const []const u8,
+    progress: ?*tui.ProgressLine,
+) !void {
     if (Dir.path.dirname(zip_path)) |parent| {
         try Dir.cwd().createDirPath(io, parent);
     }
     Dir.deleteFileAbsolute(io, zip_path) catch {};
+
+    const live_progress = if (progress) |prog| blk: {
+        prog.start();
+        break :blk prog.live_tty;
+    } else false;
+
+    const total_entries: usize = if (live_progress) blk: {
+        progress.?.update(0, 0, null, "scanning...", true);
+        const cnt = countTargetsEntriesFast(gpa, io, base_dir, rel_targets);
+        progress.?.update(0, cnt, null, "", true);
+        break :blk cnt;
+    } else 0;
 
     var native_ok = false;
 
@@ -327,10 +535,11 @@ pub fn createCompressedZip(
         if (Dir.accessAbsolute(io, tar_exe, .{})) |_| {
             var argv: std.ArrayList([]const u8) = .empty;
             defer argv.deinit(gpa);
+            try argv.appendSlice(gpa, &.{ tar_exe, "-a", "-c" });
+            if (live_progress) {
+                try argv.append(gpa, "-v");
+            }
             try argv.appendSlice(gpa, &.{
-                tar_exe,
-                "-a",
-                "-c",
                 "--options",
                 "zip:compression-level=1",
                 "-f",
@@ -345,11 +554,16 @@ pub fn createCompressedZip(
                 .environ_map = environ_map,
                 .stdin = .ignore,
                 .stdout = .ignore,
-                .stderr = .ignore,
+                .stderr = if (live_progress) .pipe else .ignore,
                 .create_no_window = true,
             }) catch null;
 
             if (child) |*c| {
+                if (live_progress) {
+                    if (c.stderr) |err_pipe| {
+                        drainPipeWithProgress(io, err_pipe, zip_path, total_entries, progress.?);
+                    }
+                }
                 const term = c.wait(io) catch std.process.Child.Term{ .unknown = 1 };
                 if (term.success()) {
                     if (verifyZipArchive(io, zip_path)) |_| {
@@ -361,7 +575,11 @@ pub fn createCompressedZip(
     } else {
         var argv: std.ArrayList([]const u8) = .empty;
         defer argv.deinit(gpa);
-        try argv.appendSlice(gpa, &.{ "zip", "-1", "-r", "-q", zip_path });
+        if (live_progress) {
+            try argv.appendSlice(gpa, &.{ "zip", "-1", "-r", zip_path });
+        } else {
+            try argv.appendSlice(gpa, &.{ "zip", "-1", "-r", "-q", zip_path });
+        }
         try argv.appendSlice(gpa, rel_targets);
 
         var child = std.process.spawn(io, .{
@@ -369,11 +587,16 @@ pub fn createCompressedZip(
             .cwd = .{ .path = base_dir },
             .environ_map = environ_map,
             .stdin = .ignore,
-            .stdout = .ignore,
+            .stdout = if (live_progress) .pipe else .ignore,
             .stderr = .ignore,
         }) catch null;
 
         if (child) |*c| {
+            if (live_progress) {
+                if (c.stdout) |out_pipe| {
+                    drainPipeWithProgress(io, out_pipe, zip_path, total_entries, progress.?);
+                }
+            }
             const term = c.wait(io) catch std.process.Child.Term{ .unknown = 1 };
             if (term.success()) {
                 if (verifyZipArchive(io, zip_path)) |_| {
@@ -384,7 +607,7 @@ pub fn createCompressedZip(
     }
 
     if (!native_ok) {
-        try createZipPure(gpa, io, zip_path, base_dir, rel_targets);
+        try createZipPureWithProgress(gpa, io, zip_path, base_dir, rel_targets, progress);
     }
 
     try verifyZipArchive(io, zip_path);
@@ -470,6 +693,18 @@ pub fn backupStoreUserConfig(
     store: types.StorePaths,
     ts_slug: []const u8,
 ) !?[]const u8 {
+    return backupStoreUserConfigProgress(arena, gpa, io, environ_map, store, ts_slug, null);
+}
+
+pub fn backupStoreUserConfigProgress(
+    arena: Allocator,
+    gpa: Allocator,
+    io: Io,
+    environ_map: *const std.process.Environ.Map,
+    store: types.StorePaths,
+    ts_slug: []const u8,
+    progress: ?*tui.ProgressLine,
+) !?[]const u8 {
     var rel_targets: std.ArrayList([]const u8) = .empty;
     for (USER_BACKUP_CANDIDATES) |cand| {
         const abs_cand = try Dir.path.join(arena, &.{ store.user_dir, cand });
@@ -484,7 +719,7 @@ pub fn backupStoreUserConfig(
     }
 
     const zip_path = try uniqueBackupZipPathAlloc(arena, io, store.store_dir, "user", ts_slug);
-    try createCompressedZip(gpa, io, environ_map, zip_path, store.store_dir, rel_targets.items);
+    try createCompressedZipWithProgress(gpa, io, environ_map, zip_path, store.store_dir, rel_targets.items, progress);
     return zip_path;
 }
 
@@ -496,6 +731,18 @@ pub fn backupStoreExtensions(
     store: types.StorePaths,
     ts_slug: []const u8,
 ) !?[]const u8 {
+    return backupStoreExtensionsProgress(arena, gpa, io, environ_map, store, ts_slug, null);
+}
+
+pub fn backupStoreExtensionsProgress(
+    arena: Allocator,
+    gpa: Allocator,
+    io: Io,
+    environ_map: *const std.process.Environ.Map,
+    store: types.StorePaths,
+    ts_slug: []const u8,
+    progress: ?*tui.ProgressLine,
+) !?[]const u8 {
     const st = Dir.cwd().statFile(io, store.extensions_dir, .{ .follow_symlinks = false }) catch return null;
     if (st.kind != .directory or !dirHasEntries(io, store.extensions_dir)) {
         return null;
@@ -503,7 +750,7 @@ pub fn backupStoreExtensions(
 
     const ext_base = Dir.path.basename(store.extensions_dir);
     const zip_path = try uniqueBackupZipPathAlloc(arena, io, store.store_dir, "extensions", ts_slug);
-    try createCompressedZip(gpa, io, environ_map, zip_path, store.store_dir, &.{ext_base});
+    try createCompressedZipWithProgress(gpa, io, environ_map, zip_path, store.store_dir, &.{ext_base}, progress);
     return zip_path;
 }
 
@@ -516,6 +763,30 @@ pub fn backupIdeUserConfigCustom(
     ts_slug: []const u8,
     include_linked: bool,
     skip_shared_files: bool,
+) !?[]const u8 {
+    return backupIdeUserConfigCustomProgress(
+        arena,
+        gpa,
+        io,
+        environ_map,
+        ide,
+        ts_slug,
+        include_linked,
+        skip_shared_files,
+        null,
+    );
+}
+
+pub fn backupIdeUserConfigCustomProgress(
+    arena: Allocator,
+    gpa: Allocator,
+    io: Io,
+    environ_map: *const std.process.Environ.Map,
+    ide: types.IdeInstallation,
+    ts_slug: []const u8,
+    include_linked: bool,
+    skip_shared_files: bool,
+    progress: ?*tui.ProgressLine,
 ) !?[]const u8 {
     var rel_targets: std.ArrayList([]const u8) = .empty;
     var found_cands: std.ArrayList([]const u8) = .empty;
@@ -560,7 +831,7 @@ pub fn backupIdeUserConfigCustom(
     const zip_path = try uniqueBackupZipPathAlloc(arena, io, ide.app_dir, "user", ts_slug);
 
     if (!has_symlink) {
-        try createCompressedZip(gpa, io, environ_map, zip_path, ide.app_dir, rel_targets.items);
+        try createCompressedZipWithProgress(gpa, io, environ_map, zip_path, ide.app_dir, rel_targets.items, progress);
         return zip_path;
     }
 
@@ -575,7 +846,7 @@ pub fn backupIdeUserConfigCustom(
         try copyTreeFollowingSymlinks(arena, io, src_p, dst_p);
     }
 
-    try createCompressedZip(gpa, io, environ_map, zip_path, stage_dir, rel_targets.items);
+    try createCompressedZipWithProgress(gpa, io, environ_map, zip_path, stage_dir, rel_targets.items, progress);
     return zip_path;
 }
 
@@ -587,7 +858,19 @@ pub fn backupIdeUserConfig(
     ide: types.IdeInstallation,
     ts_slug: []const u8,
 ) !?[]const u8 {
-    return backupIdeUserConfigCustom(arena, gpa, io, environ_map, ide, ts_slug, false, false);
+    return backupIdeUserConfigCustomProgress(arena, gpa, io, environ_map, ide, ts_slug, false, false, null);
+}
+
+pub fn backupIdeUserConfigProgress(
+    arena: Allocator,
+    gpa: Allocator,
+    io: Io,
+    environ_map: *const std.process.Environ.Map,
+    ide: types.IdeInstallation,
+    ts_slug: []const u8,
+    progress: ?*tui.ProgressLine,
+) !?[]const u8 {
+    return backupIdeUserConfigCustomProgress(arena, gpa, io, environ_map, ide, ts_slug, false, false, progress);
 }
 
 pub fn backupIdeExtensionsCustom(
@@ -600,6 +883,30 @@ pub fn backupIdeExtensionsCustom(
     ts_slug: []const u8,
     include_linked: bool,
 ) !?[]const u8 {
+    return backupIdeExtensionsCustomProgress(
+        arena,
+        gpa,
+        io,
+        environ_map,
+        ide,
+        store_opt,
+        ts_slug,
+        include_linked,
+        null,
+    );
+}
+
+pub fn backupIdeExtensionsCustomProgress(
+    arena: Allocator,
+    gpa: Allocator,
+    io: Io,
+    environ_map: *const std.process.Environ.Map,
+    ide: types.IdeInstallation,
+    store_opt: ?types.StorePaths,
+    ts_slug: []const u8,
+    include_linked: bool,
+    progress: ?*tui.ProgressLine,
+) !?[]const u8 {
     const raw_st = Dir.cwd().statFile(io, ide.extensions_dir, .{ .follow_symlinks = false }) catch return null;
 
     if (raw_st.kind == .directory) {
@@ -608,7 +915,7 @@ pub fn backupIdeExtensionsCustom(
         }
         const ext_base = Dir.path.basename(ide.extensions_dir);
         const zip_path = try uniqueBackupZipPathAlloc(arena, io, ide.dot_dir, "extensions", ts_slug);
-        try createCompressedZip(gpa, io, environ_map, zip_path, ide.dot_dir, &.{ext_base});
+        try createCompressedZipWithProgress(gpa, io, environ_map, zip_path, ide.dot_dir, &.{ext_base}, progress);
         return zip_path;
     }
 
@@ -622,7 +929,7 @@ pub fn backupIdeExtensionsCustom(
             const sp_st = Dir.cwd().statFile(io, sp.extensions_dir, .{ .follow_symlinks = false }) catch null;
             if (sp_st != null and sp_st.?.kind == .directory) {
                 const ext_base = Dir.path.basename(sp.extensions_dir);
-                try createCompressedZip(gpa, io, environ_map, zip_path, sp.store_dir, &.{ext_base});
+                try createCompressedZipWithProgress(gpa, io, environ_map, zip_path, sp.store_dir, &.{ext_base}, progress);
                 return zip_path;
             }
         }
@@ -634,7 +941,7 @@ pub fn backupIdeExtensionsCustom(
 
         const staged_ext = try Dir.path.join(arena, &.{ stage_dir, "extensions" });
         try copyTreeFollowingSymlinks(arena, io, ide.extensions_dir, staged_ext);
-        try createCompressedZip(gpa, io, environ_map, zip_path, stage_dir, &.{"extensions"});
+        try createCompressedZipWithProgress(gpa, io, environ_map, zip_path, stage_dir, &.{"extensions"}, progress);
         return zip_path;
     }
 
@@ -649,7 +956,19 @@ pub fn backupIdeExtensions(
     ide: types.IdeInstallation,
     ts_slug: []const u8,
 ) !?[]const u8 {
-    return backupIdeExtensionsCustom(arena, gpa, io, environ_map, ide, null, ts_slug, false);
+    return backupIdeExtensionsCustomProgress(arena, gpa, io, environ_map, ide, null, ts_slug, false, null);
+}
+
+pub fn backupIdeExtensionsProgress(
+    arena: Allocator,
+    gpa: Allocator,
+    io: Io,
+    environ_map: *const std.process.Environ.Map,
+    ide: types.IdeInstallation,
+    ts_slug: []const u8,
+    progress: ?*tui.ProgressLine,
+) !?[]const u8 {
+    return backupIdeExtensionsCustomProgress(arena, gpa, io, environ_map, ide, null, ts_slug, false, progress);
 }
 
 pub const BackupArchiveInfo = struct {
